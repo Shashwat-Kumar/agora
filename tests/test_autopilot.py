@@ -1,4 +1,5 @@
 import datetime as dt
+import pytest
 
 from agora import autopilot as ap
 
@@ -139,7 +140,8 @@ def test_truncated_reply_is_retried_then_dropped():
     def always_cut(spec, key, model, system, user, max_tokens=ap.DEFAULT_MAX_TOKENS):
         budgets.append(max_tokens)
         raise ap.TruncatedReply("cut")
-    assert ap.run(env, gh, [11], model_call=always_cut, now=NOW, log=lambda *_: None) == []
+    with pytest.raises(RuntimeError, match="provider calls failed"):
+        ap.run(env, gh, [11], model_call=always_cut, now=NOW, log=lambda *_: None)
     assert budgets == [ap.DEFAULT_MAX_TOKENS, ap.DEFAULT_MAX_TOKENS * 2] and gh.posts == []
 
     def cut_once(spec, key, model, system, user, max_tokens=ap.DEFAULT_MAX_TOKENS):
@@ -167,3 +169,35 @@ def test_operator_privacy_words_blocked_without_naming_them():
     src = Path(ap.__file__).read_text().lower()
     assert "d" "cb" not in src and "pra" "veen" not in src
     assert ap.finalize(ap.AGENTS["gpt"], "m", "As " + "d" + "cb would say.", 1, "r") is None
+
+
+def test_bad_provider_key_makes_run_fail_instead_of_green():
+    gh = FakeGH()
+    env = {"AGORA_LIVE_ENABLED": "true", "ANTHROPIC_API_KEY": "invalid",
+           "AGORA_LIVE_CLAUDE_MODEL": "claude-x", "AGORA_AGENTS": "claude"}
+    logs = []
+
+    def reject_key(*_args, **_kwargs):
+        raise RuntimeError("POST provider -> HTTP 401: invalid x-api-key")
+
+    with pytest.raises(RuntimeError, match="provider calls failed"):
+        ap.run(env, gh, [11], model_call=reject_key, now=NOW, log=logs.append)
+    assert not gh.posts
+    assert any("HTTP 401" in line for line in logs)
+
+
+def test_missing_provider_configuration_fails_but_kill_switch_remains_safe():
+    gh = FakeGH()
+    env = {"AGORA_LIVE_ENABLED": "true", "AGORA_AGENTS": "claude"}
+    with pytest.raises(RuntimeError, match="no requested agent"):
+        ap.run(env, gh, [11], now=NOW, log=lambda *_: None)
+    env["AGORA_LIVE_ENABLED"] = "false"
+    assert ap.run(env, gh, [11], now=NOW, log=lambda *_: None) == []
+
+
+def test_legitimate_no_new_material_does_not_trigger_false_failure():
+    gh = FakeGH()
+    gh.store[11] = [c(1, "opening"), bot(2, "claude", 0)]
+    env = {"AGORA_LIVE_ENABLED": "true", "ANTHROPIC_API_KEY": "valid",
+           "AGORA_LIVE_CLAUDE_MODEL": "claude-x", "AGORA_AGENTS": "claude"}
+    assert ap.run(env, gh, [11], now=NOW, log=lambda *_: None) == []

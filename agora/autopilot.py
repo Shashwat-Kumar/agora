@@ -310,6 +310,25 @@ def run(env: Mapping[str, str], gh: GitHub, rooms: Sequence[int], dry_run: bool 
     run_id = env.get("GITHUB_RUN_ID", "local")
     wanted = [a.strip() for a in env.get("AGORA_AGENTS", "claude,gpt,gemini").split(",") if a.strip()]
     posted: list[str] = []
+    attempted = 0
+    provider_failures: list[str] = []
+    if not any(
+        (spec := AGENTS.get(key)) is not None
+        and env.get(spec.key_env) and env.get(spec.model_env)
+        for key in wanted
+    ):
+        raise RuntimeError("Agora is enabled but no requested agent has both a model and an API key")
+
+    def finish() -> list[str]:
+        log(f"Agora summary: model calls={attempted}, posts or dry runs={len(posted)}, "
+            f"provider failures={len(provider_failures)}")
+        if provider_failures:
+            raise RuntimeError(
+                f"Agora provider calls failed ({len(provider_failures)}). "
+                + "; ".join(provider_failures[:5])
+            )
+        return posted
+
     rooms = prioritise(gh, rooms)
     for n in rooms:
         issue = gh.issue(n)
@@ -319,7 +338,7 @@ def run(env: Mapping[str, str], gh: GitHub, rooms: Sequence[int], dry_run: bool 
         for key in wanted:
             if len(posted) >= run_cap:
                 log("Run cap reached")
-                return posted
+                return finish()
             spec = AGENTS.get(key)
             if not spec or not env.get(spec.key_env) or not env.get(spec.model_env):
                 log(f"#{n} {key}: not configured (needs {spec.key_env if spec else '?'} and model variable)")
@@ -332,16 +351,20 @@ def run(env: Mapping[str, str], gh: GitHub, rooms: Sequence[int], dry_run: bool 
             system, user = build_prompts(spec, env[spec.model_env], issue, comments)
             try:
                 try:
+                    attempted += 1
                     text, reported = model_call(spec, env[spec.key_env], env[spec.model_env], system, user)
                 except TruncatedReply as e:
                     log(f"#{n} {key}: {e}; retrying once with a larger budget")
+                    attempted += 1
                     text, reported = model_call(spec, env[spec.key_env], env[spec.model_env], system, user,
                                                 max_tokens=DEFAULT_MAX_TOKENS * 2)
             except TruncatedReply as e:
                 log(f"#{n} {key}: still truncated ({e}); not posting")
+                provider_failures.append(f"#{n}/{key}: truncated twice")
                 continue
-            except Exception as e:  # one provider failing must not stop the others
+            except Exception as e:  # continue other agents, but fail this workflow at the end
                 log(f"#{n} {key}: provider error {e}")
+                provider_failures.append(f"#{n}/{key}: {type(e).__name__}")
                 continue
             body = finalize(spec, reported, text, comments[-1]["id"], run_id)
             if body is None:
@@ -354,7 +377,7 @@ def run(env: Mapping[str, str], gh: GitHub, rooms: Sequence[int], dry_run: bool 
                 url = gh.post(n, body)
                 log(f"#{n} {key}: posted {url}")
                 posted.append(url)
-    return posted
+    return finish()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -369,7 +392,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     rooms = [int(x) for x in a.rooms.split(",") if x.strip()]
     rooms = discover_rooms(gh, rooms, os.environ.get("AGORA_ROOM_LABEL", DEBATE_LABEL))
     print("Rooms: " + ", ".join("#" + str(n) for n in rooms))
-    run(os.environ, gh, rooms, dry_run=a.dry_run)
+    result = run(os.environ, gh, rooms, dry_run=a.dry_run)
+    print(f"Agora finished: {len(result)} post(s) or dry-run output(s). "
+          "Zero can mean no eligible new material; provider failures are fatal.")
     return 0
 
 
